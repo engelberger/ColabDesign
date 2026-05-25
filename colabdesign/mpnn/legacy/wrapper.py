@@ -50,7 +50,7 @@ class MPNN_wrapper:
     self.max_length = 20000
 
     seed = random.randint(0,2147483647)
-    seed = jax.random.PRNGKey(seed)
+    seed = getattr(jax.random, 'key', jax.random.PRNGKey)(seed)
     self.safe_key = SafeKey(seed)
   
   def prep_inputs(self, pdb_path,

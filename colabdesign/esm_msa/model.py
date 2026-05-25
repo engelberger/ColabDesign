@@ -118,7 +118,7 @@ class RunModel:
     _forward_t = hk.transform(_forward)
     self.init = jax.jit(_forward_t.init)
     self.apply = jax.jit(_forward_t.apply)
-    self.key = jax.random.PRNGKey(42)
+    self.key = getattr(jax.random, 'key', jax.random.PRNGKey)(42)
 
   def load_params(self, path):
     self.params = joblib.load(path)

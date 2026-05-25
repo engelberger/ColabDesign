@@ -81,7 +81,7 @@ def _kmeans(X, X_weight, n_clusters=8, n_init=10, max_iter=300, tol=1e-4, seed=0
             "inertia":_inertia(means)}
 
   # mulitple runs
-  key = jax.random.PRNGKey(seed)
+  key = getattr(jax.random, 'key', jax.random.PRNGKey)(seed)
   if n_init > 0:
     out = jax.vmap(single_run)(jax.random.split(key,n_init))
     i = out["inertia"].argmin()
@@ -112,7 +112,7 @@ def kmeans_sample(msa, msa_weights, k=1, samples=None, seed=0):
   kms = kmeans(jnp.asarray(msa), jnp.asarray(msa_weights), k=k, seed=seed)
 
   # sample sequences from kmeans
-  key = jax.random.PRNGKey(seed)
+  key = getattr(jax.random, 'key', jax.random.PRNGKey)(seed)
   N,L,A = msa.shape
   if samples is None:
     # if number of samples is undefined, set to size of input MSA

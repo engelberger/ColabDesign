@@ -304,7 +304,7 @@ class MRF_BM:
     if temp is None: temp = self.temp
 
     self.params = self.opt.get_params()
-    key = jax.random.PRNGKey(seed)
+    key = getattr(jax.random, 'key', jax.random.PRNGKey)(seed)
     return sample_msa(samples=samples,
                       burn_in=self.burn_in,
                       order=self.order)(key, self.params)["msa"]

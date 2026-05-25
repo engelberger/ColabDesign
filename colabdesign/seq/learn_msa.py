@@ -17,7 +17,7 @@ class LEARN_MSA:
     assert mode in ["tied","full"]
     assert k > 0
 
-    key = jax.random.PRNGKey(seed)
+    key = getattr(jax.random, 'key', jax.random.PRNGKey)(seed)
     self.k = k
 
     # collect X stats 

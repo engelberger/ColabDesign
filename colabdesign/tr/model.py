@@ -136,7 +136,7 @@ class mk_tr_model(design_model):
       # compute background distribution
       if length is not None: self._len = length
       self._inputs["6D_bkg"] = []
-      key = jax.random.PRNGKey(0)
+      key = getattr(jax.random, 'key', jax.random.PRNGKey)(0)
       for n in range(1,6):
         p = os.path.join(self._data_dir,os.path.join("bkgr_models",f"bkgr0{n}.npy"))
         self._inputs["6D_bkg"].append(self._bkg_model(get_model_params(p), key, self._len))

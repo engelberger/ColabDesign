@@ -81,10 +81,11 @@ QUAT_MULTIPLY_BY_VEC = QUAT_MULTIPLY[:, 1:, :]
 
 
 def rot_to_quat(rot, unstack_inputs=False):
-  """Convert rotation matrix to quaternion.
+  """Convert rotation matrix to quaternion (Shepperd's method).
 
-  Note that this function calls self_adjoint_eig which is extremely expensive on
-  the GPU. If at all possible, this function should run on the CPU.
+  Uses a numerically stable direct algebraic method instead of
+  eigendecomposition, enabling execution on backends that lack eigh
+  (e.g., Apple Metal / MPS).
 
   Args:
      rot: rotation matrix (see below for format).
@@ -92,26 +93,56 @@ def rot_to_quat(rot, unstack_inputs=False):
        otherwise the rotation matrix should be a list of lists of tensors.
 
   Returns:
-    Quaternion as (..., 4) tensor.
+    Quaternion as (..., 4) tensor with convention [w, x, y, z].
   """
   if unstack_inputs:
     rot = [jnp.moveaxis(x, -1, 0) for x in jnp.moveaxis(rot, -2, 0)]
 
   [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = rot
 
-  # pylint: disable=bad-whitespace
-  k = [[ xx + yy + zz,      zy - yz,      xz - zx,      yx - xy,],
-       [      zy - yz, xx - yy - zz,      xy + yx,      xz + zx,],
-       [      xz - zx,      xy + yx, yy - xx - zz,      yz + zy,],
-       [      yx - xy,      xz + zx,      yz + zy, zz - xx - yy,]]
-  # pylint: enable=bad-whitespace
+  # Shepperd's method: compute all four quaternion candidates and select
+  # the one with the largest denominator for numerical stability.
+  # Each candidate avoids division by a near-zero value.
+  eps = 1e-10
 
-  k = (1./3.) * jnp.stack([jnp.stack(x, axis=-1) for x in k],
-                          axis=-2)
+  # Candidate 0: w is largest
+  t0 = 1.0 + xx + yy + zz
+  r0 = jnp.sqrt(jnp.maximum(t0, eps))
+  q0 = jnp.stack([r0, (zy - yz) / r0, (xz - zx) / r0, (yx - xy) / r0],
+                 axis=-1) * 0.5
 
-  # Get eigenvalues in non-decreasing order and associated.
-  _, qs = jnp.linalg.eigh(k)
-  return qs[..., -1]
+  # Candidate 1: x is largest
+  t1 = 1.0 + xx - yy - zz
+  r1 = jnp.sqrt(jnp.maximum(t1, eps))
+  q1 = jnp.stack([(zy - yz) / r1, r1, (xy + yx) / r1, (xz + zx) / r1],
+                 axis=-1) * 0.5
+
+  # Candidate 2: y is largest
+  t2 = 1.0 - xx + yy - zz
+  r2 = jnp.sqrt(jnp.maximum(t2, eps))
+  q2 = jnp.stack([(xz - zx) / r2, (xy + yx) / r2, r2, (yz + zy) / r2],
+                 axis=-1) * 0.5
+
+  # Candidate 3: z is largest
+  t3 = 1.0 - xx - yy + zz
+  r3 = jnp.sqrt(jnp.maximum(t3, eps))
+  q3 = jnp.stack([(yx - xy) / r3, (xz + zx) / r3, (yz + zy) / r3, r3],
+                 axis=-1) * 0.5
+
+  # Select the candidate with the largest trace component using nested jnp.where
+  # (avoids take_along_axis broadcasting issues with scalar inputs)
+  use0 = (t0 >= t1) & (t0 >= t2) & (t0 >= t3)
+  use1 = (~use0) & (t1 >= t2) & (t1 >= t3)
+  use2 = (~use0) & (~use1) & (t2 >= t3)
+
+  quat = jnp.where(use0[..., None], q0,
+         jnp.where(use1[..., None], q1,
+         jnp.where(use2[..., None], q2, q3)))
+
+  # Normalize and ensure w >= 0 (canonical quaternion)
+  quat = quat / jnp.linalg.norm(quat, axis=-1, keepdims=True)
+  quat = jnp.where(quat[..., :1] < 0, -quat, quat)
+  return quat
 
 
 def rot_list_to_tensor(rot_list):

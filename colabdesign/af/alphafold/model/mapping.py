@@ -56,9 +56,24 @@ def _maybe_get_size(array, axis):
     return array.shape[axis]
 
 
+def _flatten_axes_public(name, treedef, axes):
+  """Public-API replacement for jax.api_util.flatten_axes (removed in JAX 0.5+).
+
+  Flattens a pytree of axis specifications to match the flat leaf structure
+  of the corresponding values pytree.
+  """
+  flat_axes = jax.tree_util.tree_leaves(
+      jax.tree_util.tree_map(lambda _v, a: a, treedef.unflatten(
+          range(treedef.num_leaves)), axes))
+  return flat_axes
+
+
 def _expand_axes(axes, values, name='sharded_apply'):
   values_tree_def = jax.tree_util.tree_flatten(values)[1]
-  flat_axes = jax.api_util.flatten_axes(name, values_tree_def, axes)
+  try:
+    flat_axes = jax.api_util.flatten_axes(name, values_tree_def, axes)
+  except AttributeError:
+    flat_axes = _flatten_axes_public(name, values_tree_def, axes)
   # Replace None's with PROXY
   flat_axes = [PROXY if x is None else x for x in flat_axes]
   return jax.tree_util.tree_unflatten(values_tree_def, flat_axes)

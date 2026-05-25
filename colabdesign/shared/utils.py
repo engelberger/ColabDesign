@@ -5,12 +5,19 @@ import jax.numpy as jnp
 import sys, gc
 
 def clear_mem():
-  # clear vram (GPU)
-  backend = jax.lib.xla_bridge.get_backend()
-  if hasattr(backend,'live_buffers'):
-    for buf in backend.live_buffers():
-      buf.delete()
-  # clear ram (CPU)
+  """Clear device memory. Works on CUDA, Metal/MPS, and CPU."""
+  try:
+    # JAX 0.10+: use public cache-clearing API
+    jax.clear_caches()
+  except AttributeError:
+    # JAX 0.4.x fallback: use internal xla_bridge API
+    try:
+      backend = jax.lib.xla_bridge.get_backend()
+      if hasattr(backend, 'live_buffers'):
+        for buf in backend.live_buffers():
+          buf.delete()
+    except Exception:
+      pass
   gc.collect()
   
 def update_dict(D, *args, **kwargs):
@@ -79,7 +86,8 @@ class Key():
   def __init__(self, key=None, seed=None):
     if key is None:
       self.seed = random.randint(0,2147483647) if seed is None else seed
-      self.key = jax.random.PRNGKey(self.seed) 
+      _key_fn = getattr(jax.random, 'key', jax.random.PRNGKey)
+      self.key = _key_fn(self.seed)
     else:
       self.key = key
   def get(self, num=1):
