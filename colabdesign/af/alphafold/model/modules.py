@@ -553,6 +553,14 @@ class Attention(hk.Module):
 
     block_q = min(block_q, q_len)
     block_k = min(block_k, kv_len)
+    # Triton requires power-of-two block sizes; round down to nearest power of 2
+    def _prev_pow2(x):
+      p = 1
+      while p * 2 <= x:
+        p *= 2
+      return p
+    block_q = _prev_pow2(block_q)
+    block_k = _prev_pow2(block_k)
 
     if grid is None:
       grid = (pl.cdiv(q_len, block_q), batch_size, num_heads)
