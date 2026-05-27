@@ -30,6 +30,12 @@ from colabdesign.af.alphafold.model import utils
 import haiku as hk
 import jax
 import jax.numpy as jnp
+import jax.lax as lax
+try:
+  from jax.experimental import pallas as pl
+  _PALLAS_AVAILABLE = True
+except ImportError:
+  _PALLAS_AVAILABLE = False
 
 from colabdesign.af.alphafold.model.r3 import Rigids, Rots, Vecs
 
@@ -303,15 +309,16 @@ class Attention(hk.Module):
     self.global_config = global_config
     self.output_dim = output_dim
 
-  def __call__(self, q_data, m_data, bias, nonbatched_bias=None):
+  def __call__(self, q_data, m_data, mask, nonbatched_bias=None):
     """Builds Attention module.
 
     Arguments:
       q_data: A tensor of queries, shape [batch_size, N_queries, q_channels].
       m_data: A tensor of memories from which the keys and values are
         projected, shape [batch_size, N_keys, m_channels].
-      bias: A bias for the attention, shape [batch_size, N_queries, N_keys].
-      nonbatched_bias: Shared bias, shape [N_queries, N_keys].
+      mask: A mask for the attention, shape [batch_size or 1, N_heads or 1,
+        N_queries or 1, N_keys]. Values are 0/1 (not pre-scaled bias).
+      nonbatched_bias: Shared bias, shape [N_heads, N_queries, N_keys].
 
     Returns:
       A float32 tensor of shape [batch_size, N_queries, output_dim].
@@ -325,6 +332,7 @@ class Attention(hk.Module):
     key_dim = key_dim // num_head
     value_dim = value_dim // num_head
 
+    # weight loading
     q_weights = hk.get_parameter(
         'query_w', shape=(q_data.shape[-1], num_head, key_dim),
         dtype=q_data.dtype,
@@ -337,19 +345,6 @@ class Attention(hk.Module):
         'value_w', shape=(m_data.shape[-1], num_head, value_dim),
         dtype=q_data.dtype,
         init=glorot_uniform())
-
-    q = jnp.einsum('bqa,ahc->bqhc', q_data, q_weights) * key_dim**(-0.5)
-    k = jnp.einsum('bka,ahc->bkhc', m_data, k_weights)
-    v = jnp.einsum('bka,ahc->bkhc', m_data, v_weights)
-    logits = jnp.einsum('bqhc,bkhc->bhqk', q, k) + bias
-    if nonbatched_bias is not None:
-      logits += jnp.expand_dims(nonbatched_bias, axis=0)
-
-    # patch for jax > 0.3.25
-    logits = jnp.clip(logits,-1e8,1e8)
-
-    weights = jax.nn.softmax(logits)
-    weighted_avg = jnp.einsum('bhqk,bkhc->bqhc', weights, v)
 
     if self.global_config.zero_init:
       init = hk.initializers.Constant(0.0)
@@ -368,24 +363,260 @@ class Attention(hk.Module):
           dtype=q_data.dtype,
           init=hk.initializers.Constant(1.0))
 
-      gate_values = jnp.einsum('bqc, chv->bqhv', q_data,
-                               gating_weights) + gating_bias
-
-      gate_values = jax.nn.sigmoid(gate_values)
-
-      weighted_avg *= gate_values
-
     o_weights = hk.get_parameter(
         'output_w', shape=(num_head, value_dim, self.output_dim),
         dtype=q_data.dtype,
         init=init)
-    o_bias = hk.get_parameter('output_b', shape=(self.output_dim,),
-                              dtype=q_data.dtype,
-                              init=hk.initializers.Constant(0.0))
+    o_bias = hk.get_parameter(
+        'output_b', shape=(self.output_dim,),
+        dtype=q_data.dtype,
+        init=hk.initializers.Constant(0.0))
 
+    # pre-kernel
+    if self.config.gating:
+      gate_values = jnp.einsum('bqc, chv->bqhv', q_data,
+                              gating_weights) + gating_bias
+      gate_values = jax.nn.sigmoid(gate_values)
+    else:
+      gate_values = None
+    q = jnp.einsum('bqa,ahc->bqhc', q_data, q_weights) * key_dim**(-0.5)
+    k = jnp.einsum('bka,ahc->bkhc', m_data, k_weights)
+    v = jnp.einsum('bka,ahc->bkhc', m_data, v_weights)
+
+    # kernel dispatch
+    q_len, k_len = q.shape[1], k.shape[1]
+    kernel = functools.partial(self.flash_kernel, **self.global_config.flash) if (
+      _PALLAS_AVAILABLE and
+      self.global_config.use_flash_attention and
+      q_len >= self.global_config.flash.block_q and
+      k_len >= self.global_config.flash.block_k) else self.reference_kernel
+    weighted_avg = kernel(q, k, v, mask=mask, nonbatched_bias=nonbatched_bias, gate_values=gate_values)
+
+    # post-kernel
     output = jnp.einsum('bqhc,hco->bqo', weighted_avg, o_weights) + o_bias
 
     return output
+
+  @staticmethod
+  def reference_kernel(q, k, v, mask, nonbatched_bias=None, gate_values=None):
+    """Standard attention kernel (einsum + softmax). Numerically identical to
+    the original ColabDesign attention when use_flash_attention=False."""
+    bias = 1e9 * (mask - 1.)
+    logits = jnp.einsum('bqhc,bkhc->bhqk', q, k) + bias
+    if nonbatched_bias is not None:
+      logits += jnp.expand_dims(nonbatched_bias, axis=0)
+    # patch for jax > 0.3.25
+    logits = jnp.clip(logits, -1e8, 1e8)
+    weights = jax.nn.softmax(logits)
+    weighted_avg = jnp.einsum('bhqk,bkhc->bqhc', weights, v)
+    if gate_values is not None:
+      weighted_avg *= gate_values
+    return weighted_avg
+
+  @staticmethod
+  def flash_pallas_kernel(
+    # Input arrays
+    q_ref,
+    k_ref,
+    v_ref,
+    gate_values_ref,
+    mask_ref,
+    logit_bias_ref,
+    # Output arrays
+    o_ref,
+    L_ref,
+    # Options
+    block_q: int,
+    block_k: int,
+  ):
+    """Pallas kernel implementing FlashAttention2 Algorithm 1."""
+    _log = jnp.log
+    _exp = jnp.exp
+    _maximum = jnp.maximum
+    _rowmax = lambda x: x.max(axis=-1)
+    _rowsum = lambda x: x.sum(axis=-1)
+    _diag = lambda x: x[:, None]
+    _dot = lambda a, b: pl.dot(a.astype(b.dtype), b)
+    _generate_1d_bounds_mask = lambda ref, start, block_size: (
+      lax.iota(jnp.int32, block_size) + start * block_size < ref.shape[0]
+      if (ref.shape[0] % block_size != 0) else None)
+    _head_dim_mask = lambda ref: jax.lax.iota(jnp.int32, 16) < ref.shape[-1]
+    def _combine_masks(*masks):
+      dims = set(range(len(masks)))
+      masks = [jnp.expand_dims(m, tuple(dims - set({i})))
+               for i, m in enumerate(masks) if m is not None]
+      if len(masks) == 0:
+        return None
+      mask = functools.reduce(lambda x, y: x & y, masks)
+      return mask
+    def _load_mask_kwargs(masks, other=0.):
+      m = _combine_masks(*masks)
+      return {'mask': m, 'other': other} if (m is not None) else {}
+    def _padding_load(ref, sl, dim0_mask=None):
+      if ref.shape[-1] >= 16:
+        return pl.load(ref, (sl, pl.dslice(None)),
+                       **_load_mask_kwargs((dim0_mask, None)))
+      return pl.load(ref, (sl, pl.dslice(0, 16)),
+                     **_load_mask_kwargs((dim0_mask, _head_dim_mask(ref))))
+    def _padding_store(ref, sl, val, dim0_mask=None):
+      if ref.shape[-1] >= 16:
+        pl.store(ref, (sl, pl.dslice(None)), val,
+                 mask=_combine_masks(dim0_mask, None))
+      else:
+        pl.store(ref, (sl, pl.dslice(0, 16)), val,
+                 mask=_combine_masks(dim0_mask, _head_dim_mask(ref)))
+
+    m_init = jnp.zeros(block_q, dtype=jnp.float32) - 1e9
+    l_init = jnp.zeros(block_q, dtype=jnp.float32)
+    o_init = jnp.zeros((block_q, max(v_ref.shape[-1], 16)), dtype=jnp.float32)
+
+    start_q = pl.program_id(0)
+    q_slice = pl.dslice(start_q * block_q, block_q)
+    q_bounds_mask = _generate_1d_bounds_mask(q_ref, start_q, block_q)
+    q = _padding_load(q_ref, q_slice, q_bounds_mask)
+
+    def body(start_k, carry):
+      o_prev, m_prev, l_prev = carry
+      k_slice = pl.dslice(start_k * block_k, block_k)
+      kv_bounds_mask = _generate_1d_bounds_mask(k_ref, start_k, block_k)
+
+      k = _padding_load(k_ref, k_slice, kv_bounds_mask)
+      v = _padding_load(v_ref, k_slice, kv_bounds_mask)
+      qk = pl.dot(q, k.T)
+
+      if logit_bias_ref is not None:
+        logit_bias = pl.load(logit_bias_ref, (q_slice, k_slice),
+                             **_load_mask_kwargs((q_bounds_mask, kv_bounds_mask)))
+        qk += logit_bias
+
+      if mask_ref is not None:
+        kv_only_mask = (mask_ref.shape[0] == 1)
+        mk = pl.load(mask_ref,
+                      (pl.dslice(0, 1) if kv_only_mask else q_slice, k_slice),
+                      **_load_mask_kwargs(
+                        (None if kv_only_mask else q_bounds_mask,
+                         kv_bounds_mask)))
+        qk = jnp.where(mk, qk, -1e9)
+
+      bounds_mask = _combine_masks(q_bounds_mask, kv_bounds_mask)
+      if bounds_mask is not None:
+        qk = jnp.where(bounds_mask, qk, -1e9)
+
+      s = qk
+      rowmax_s = _rowmax(s)
+      m = _maximum(m_prev, rowmax_s)
+      p = _exp(s - _diag(m))
+      l = _exp(m_prev - m) * l_prev + _rowsum(p)
+      o = _diag(_exp(m_prev - m)) * o_prev + _dot(p, v)
+      return o, m, l
+
+    kv_len = k_ref.shape[0]
+    n_blocks = pl.cdiv(kv_len, block_k)
+    o, m, l = lax.fori_loop(0, n_blocks, body, (o_init, m_init, l_init))
+
+    if gate_values_ref is not None:
+      gv = _padding_load(gate_values_ref, q_slice, q_bounds_mask)
+      o *= gv
+
+    o *= _diag(1. / l)
+
+    if L_ref is not None:
+      L = m + _log(l)
+      pl.store(L_ref, (q_slice,), L, mask=q_bounds_mask)
+    o = o.astype(o_ref.dtype)
+    _padding_store(o_ref, q_slice, o, q_bounds_mask)
+
+  @classmethod
+  def flash_kernel(
+      cls,
+      q,
+      k,
+      v,
+      gate_values=None,
+      mask=None,
+      nonbatched_bias=None,
+      return_residual=False,
+      block_q=32,
+      block_k=32,
+      num_warps=2,
+      num_stages=2,
+      grid=None,
+      interpret=False,
+      debug=False,
+  ):
+    """Flash attention via Pallas/Triton. Requires Ampere+ GPU."""
+    if mask is not None:
+      mask = mask.astype(jnp.bool_)
+    batch_size, q_len, num_heads, qk_head_dim = q.shape
+    _, kv_len, _, _ = k.shape
+    _, _, _, v_head_dim = v.shape
+
+    block_q = min(block_q, q_len)
+    block_k = min(block_k, kv_len)
+
+    if grid is None:
+      grid = (pl.cdiv(q_len, block_q), batch_size, num_heads)
+
+    kernel = functools.partial(cls.flash_pallas_kernel,
+                              block_q=block_q,
+                              block_k=block_k)
+    out_shape = (
+        jax.ShapeDtypeStruct(
+            shape=(batch_size, q_len, num_heads, v_head_dim), dtype=q.dtype),
+        jax.ShapeDtypeStruct(
+            shape=(batch_size, num_heads, q_len),
+            dtype=jnp.float32) if return_residual else None,
+    )
+    in_specs = (
+        pl.BlockSpec(
+            lambda _, j, k: (j, 0, k, 0),
+            (None, q_len, None, qk_head_dim)),
+        pl.BlockSpec(
+            lambda _, j, k: (j, 0, k, 0),
+            (None, kv_len, None, qk_head_dim)),
+        pl.BlockSpec(
+            lambda _, j, k: (j, 0, k, 0),
+            (None, kv_len, None, v_head_dim)),
+    )
+    in_specs += (None,) if (gate_values is None) else (
+      pl.BlockSpec(
+          lambda _, j, k: (j, 0, k, 0),
+          (None, q_len, None, v_head_dim)),
+    )
+    in_specs += (None,) if (mask is None) else (
+      pl.BlockSpec(
+          lambda _, j, k: (
+            j if mask.shape[0] != 1 else 0,
+            k if mask.shape[1] != 1 else 0,
+            0, 0),
+          (None, None,) + mask.shape[2:4]),
+    )
+    in_specs += (None,) if (nonbatched_bias is None) else (
+      pl.BlockSpec(
+          lambda _, j, k: (k, 0, 0),
+          (None, q_len, kv_len)),
+    )
+
+    out, L = pl.pallas_call(
+        kernel,
+        grid=grid,
+        in_specs=in_specs,
+        out_specs=(
+            pl.BlockSpec(
+                lambda _, j, k: (j, 0, k, 0),
+                (None, q_len, None, v_head_dim)),
+            pl.BlockSpec(
+                lambda _, j, k: (j, k, 0),
+                (None, None, q_len)) if return_residual else None,
+        ),
+        compiler_params=dict(
+            triton=dict(num_warps=num_warps, num_stages=num_stages)),
+        out_shape=out_shape,
+        debug=debug,
+        interpret=interpret,
+        name="flash_attention",
+    )(q, k, v, gate_values, mask, nonbatched_bias)
+    return out
 
 
 class GlobalAttention(hk.Module):
@@ -518,8 +749,8 @@ class MSARowAttentionWithPairBias(hk.Module):
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_row'
 
-    bias = (1e9 * (msa_mask - 1.))[:, None, None, :]
-    assert len(bias.shape) == 4
+    mask = msa_mask[:, None, None, :]
+    assert len(mask.shape) == 4
 
     msa_act = common_modules.LayerNorm(
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
@@ -540,13 +771,13 @@ class MSARowAttentionWithPairBias(hk.Module):
         init=hk.initializers.RandomNormal(stddev=init_factor))
     nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
     nonbatched_bias = nonbatched_bias + (1e9 * (pair_mask - 1.0))
-    
+
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1])
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
-        batched_args=[msa_act, msa_act, bias],
+        batched_args=[msa_act, msa_act, mask],
         nonbatched_args=[nonbatched_bias],
         low_memory=self.global_config.subbatch_size is not None)
 
@@ -585,8 +816,8 @@ class MSAColumnAttention(hk.Module):
     msa_act = jnp.swapaxes(msa_act, -2, -3)
     msa_mask = jnp.swapaxes(msa_mask, -1, -2)
 
-    bias = (1e9 * (msa_mask - 1.))[:, None, None, :]
-    assert len(bias.shape) == 4
+    mask = msa_mask[:, None, None, :]
+    assert len(mask.shape) == 4
 
     msa_act = common_modules.LayerNorm(
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
@@ -597,7 +828,7 @@ class MSAColumnAttention(hk.Module):
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
-        batched_args=[msa_act, msa_act, bias],
+        batched_args=[msa_act, msa_act, mask],
         nonbatched_args=[],
         low_memory=self.global_config.subbatch_size is not None)
 
@@ -694,8 +925,8 @@ class TriangleAttention(hk.Module):
       pair_act = jnp.swapaxes(pair_act, -2, -3)
       pair_mask = jnp.swapaxes(pair_mask, -1, -2)
 
-    bias = (1e9 * (pair_mask - 1.))[:, None, None, :]
-    assert len(bias.shape) == 4
+    mask = pair_mask[:, None, None, :]
+    assert len(mask.shape) == 4
 
     pair_act = common_modules.LayerNorm(
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
@@ -714,7 +945,7 @@ class TriangleAttention(hk.Module):
     pair_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
-        batched_args=[pair_act, pair_act, bias],
+        batched_args=[pair_act, pair_act, mask],
         nonbatched_args=[nonbatched_bias],
         low_memory=self.global_config.subbatch_size is not None)
 
@@ -1795,11 +2026,11 @@ class TemplateEmbedding(hk.Module):
         jnp.transpose(template_pair_representation, [1, 2, 0, 3]),
         [num_res * num_res, num_templates, num_channels])
 
-    bias = (1e9 * (template_mask[None, None, None, :] - 1.))
+    mask = template_mask[None, None, None, :]
 
     template_pointwise_attention_module = Attention(
         self.config.attention, self.global_config, query_num_channels)
-    nonbatched_args = [bias]
+    nonbatched_args = [mask]
     batched_args = [flat_query, flat_templates]
 
     embedding = mapping.inference_subbatch(
